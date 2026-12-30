@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MAD DRIVE 3D</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;overflow:hidden;background:#101820;color:white;font-family:Arial}
+canvas{display:block}
+#menu,#pause,#result{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;background:linear-gradient(145deg,#071522,#17425c);padding:18px}
+h1{font-size:clamp(40px,9vw,75px);color:#00e5ff;text-shadow:0 0 20px #008cff}
+button{border:0;border-radius:9px;padding:13px 20px;margin:5px;background:#00d5ff;color:#061522;font-weight:bold;font-size:16px}
+#levels{display:grid;grid-template-columns:repeat(5,1fr);gap:5px;max-width:350px}
+#levels button{padding:10px 5px;font-size:14px}
+#hud{position:absolute;z-index:2;top:10px;left:10px;right:10px;display:none;justify-content:space-between;align-items:center}
+.info{background:#071522dd;padding:10px;border-radius:8px;font-weight:bold}
+#controls{position:absolute;bottom:15px;left:0;right:0;z-index:3;display:none;justify-content:space-between;padding:0 18px}
+.control{width:75px;height:75px;border-radius:50%;font-size:27px;background:#071522dd;color:white;border:2px solid #00d5ff;touch-action:none}
+#pause,#result{display:none}
+.small{font-size:12px;opacity:.8}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="menu">
+<h1>MAD DRIVE 3D</h1><h2>🏎️ ¡Supera los 30 niveles!</h2>
+<p>Conduce, salta y llega a la meta.</p>
+<button onclick="start(1)">▶ JUGAR</button>
+<h3>SELECCIONAR NIVEL</h3><div id="levels"></div>
+<p class="small">30 circuitos · Rampas · Obstáculos · Saltos</p>
+</div>
+<div id="hud">
+<div class="info">NIVEL <span id="level">1</span>/30</div>
+<div class="info" id="message">🏁 EN CARRERA</div>
+<button onclick="pauseGame()">Ⅱ</button>
+</div>
+<div id="controls">
+<button class="control" id="reverse">◀</button>
+<button class="control" id="accelerate">▶</button>
+</div>
+<div id="pause">
+<h1>PAUSA</h1><button onclick="resumeGame()">CONTINUAR</button>
+<button onclick="restart()">REINICIAR</button><button onclick="menu()">MENÚ</button>
+</div>
+<div id="result">
+<h1 id="resultTitle">¡GENIAL!</h1><p id="resultText"></p>
+<button onclick="nextLevel()">SIGUIENTE NIVEL</button><button onclick="restart()">REPETIR</button>
+</div>
+<script type="module">
+import * as THREE from "three";
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x91c9ec);
+scene.fog=new THREE.Fog(0x91c9ec,55,160);
+const camera=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,.1,400);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.2;
+document.body.appendChild(renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff,0x506477,2));
+const sun=new THREE.DirectionalLight(0xffffff,3);
+sun.position.set(-15,30,15);sun.castShadow=true;
+sun.shadow.mapSize.set(2048,2048);scene.add(sun);
+const mat=(color,roughness=.7,metalness=0)=>new THREE.MeshStandardMaterial({color,roughness,metalness});
+const roadMat=mat(0x777777),grassMat=mat(0x347b43),black=mat(0x101010),blue=mat(0x00aaff,.3,.5),obstacleMat=mat(0xe94330);
+const car=new THREE.Group();scene.add(car);
+const chassis=new THREE.Mesh(new THREE.BoxGeometry(2.5,.65,1.4),blue);
+chassis.position.y=.6;chassis.castShadow=true;car.add(chassis);
+const cabin=new THREE.Mesh(new THREE.BoxGeometry(1.4,.7,1.15),mat(0x70cbed,.2,.5));
+cabin.position.set(-.15,1.2,0);cabin.castShadow=true;car.add(cabin);
+const wheels=[];
+for(const x of [-.85,.85])for(const z of [-.72,.72]){
+ const wheel=new THREE.Mesh(new THREE.CylinderGeometry(.43,.43,.3,24),black);
+ wheel.rotation.x=Math.PI/2;wheel.position.set(x,.3,z);wheel.castShadow=true;car.add(wheel);wheels.push(wheel);
+}
+let level=1,playing=false,paused=false,vx=0,vy=0,rotation=0,angular=0;
+let terrain=[],objects=[],finish=100,last=0,won=false;
+const keys={forward:false,reverse:false};
+function clear(){
+ objects.forEach(o=>{scene.remove(o);o.traverse?.(c=>{if(c.geometry)c.geometry.dispose();});});
+ objects=[];terrain=[];
+}
+function ground(x1,x2,y1,y2){
+ const length=Math.hypot(x2-x1,y2-y1),angle=Math.atan2(y2-y1,x2-x1);
+ const mesh=new THREE.Mesh(new THREE.BoxGeometry(length,.8,9),roadMat);
+ mesh.position.set((x1+x2)/2,(y1+y2)/2-.4,0);mesh.rotation.z=angle;
+ mesh.receiveShadow=true;mesh.castShadow=true;scene.add(mesh);objects.push(mesh);
+ terrain.push({x1,x2,y1,y2});
+}
+function groundAt(x){
+ for(const t of terrain)if(x>=Math.min(t.x1,t.x2)&&x<=Math.max(t.x1,t.x2)){
+  const r=(x-t.x1)/(t.x2-t.x1);return t.y1+(t.y2-t.y1)*r;
+ }
+ return null;
+}
+function obstacle(x,y,type){
+ const mesh=new THREE.Mesh(type?new THREE.CylinderGeometry(.9,.9,2,16):new THREE.BoxGeometry(2,2,2),obstacleMat);
+ mesh.position.set(x,y,0);mesh.castShadow=true;scene.add(mesh);objects.push(mesh);
+}
+function makeLevel(n){
+ clear();ground(-25,8,0,0);let x=8,y=0;
+ const count=4+Math.floor(n/2);
+ for(let i=0;i<count;i++){
+  const gap=2+Math.min(n*.12,4),length=9+(i%2)*3;
+  const rise=(i%2===0?1:-.6)*(.4+n*.035),nextY=y+rise;
+  ground(x+gap,x+gap+length,nextY,nextY);
+  if(i%2===0)ground(x+1,x+gap-2,y,nextY);
+  if(n>=4&&i%2===1)obstacle(x+gap+length/2,nextY+1,i%3===0?1:0);
+  if(n>=10&&i%3===0){
+   const platform=new THREE.Mesh(new THREE.BoxGeometry(5,.7,9),mat(0xe3a52e));
+   platform.position.set(x+gap+length+2,nextY+2,0);scene.add(platform);objects.push(platform);
+  }
+  x+=gap+length;y=nextY;
+ }
+ finish=x+25;ground(x,x+30,y,y);
+ const pole=new THREE.Mesh(new THREE.CylinderGeometry(.12,.12,6,12),mat(0xffffff));
+ pole.position.set(finish,3,0);scene.add(pole);objects.push(pole);
+ const flag=new THREE.Mesh(new THREE.BoxGeometry(2,1.2,.1),mat(0xffdb00));
+ flag.position.set(finish+1,5,0);scene.add(flag);objects.push(flag);
+ const floor=new THREE.Mesh(new THREE.PlaneGeometry(600,200),grassMat);
+ floor.rotation.x=-Math.PI/2;floor.position.set(130,-2.5,-15);scene.add(floor);objects.push(floor);
+ for(let i=0;i<45;i++){
+  const tree=new THREE.Group();
+  const trunk=new THREE.Mesh(new THREE.CylinderGeometry(.15,.2,2,8),mat(0x704b2c));
+  trunk.position.y=1;tree.add(trunk);
+  const leaves=new THREE.Mesh(new THREE.ConeGeometry(1.4,3,8),mat(0x248343));
+  leaves.position.y=3;tree.add(leaves);
+  tree.position.set(-15+i*7,-1.5,-8);scene.add(tree);objects.push(tree);
+ }
+}
+function reset(){car.position.set(-12,1,0);car.rotation.set(0,0,0);vx=0;vy=0;rotation=0;angular=0;}
+function start(n){
+ level=n;makeLevel(level);reset();playing=true;paused=false;won=false;last=performance.now();
+ document.getElementById("menu").style.display="none";
+ document.getElementById("pause").style.display="none";
+ document.getElementById("result").style.display="none";
+ document.getElementById("hud").style.display="flex";
+ document.getElementById("controls").style.display="flex";
+ document.getElementById("level").textContent=level;
+ document.getElementById("message").textContent="🏁 EN CARRERA";
+}
+function fail(){
+ if(!playing)return;playing=false;
+ document.getElementById("resultTitle").textContent="💥 ¡HAS VOLCADO!";
+ document.getElementById("resultText").textContent="Vuelve a intentarlo para superar el nivel "+level+".";
+ document.querySelector("#result button").style.display="none";
+ document.getElementById("result").style.display="flex";
+}
+function victory(){
+ if(!playing)return;playing=false;won=true;
+ document.getElementById("resultTitle").textContent=level===30?"🏆 ¡CAMPEÓN!":"🏁 ¡NIVEL SUPERADO!";
+ document.getElementById("resultText").textContent=level===30?"¡Has terminado los 30 niveles!":"Has completado el nivel "+level+".";
+ document.querySelector("#result button").style.display=level===30?"none":"inline-block";
+ document.getElementById("result").style.display="flex";
+}
+function nextLevel(){if(level<30)start(level+1);else menu();}
+function restart(){start(level);}
+function menu(){
+ playing=false;paused=false;
+ document.getElementById("menu").style.display="flex";
+ document.getElementById("pause").style.display="none";
+ document.getElementById("result").style.display="none";
+ document.getElementById("hud").style.display="none";
+ document.getElementById("controls").style.display="none";
+}
+function pauseGame(){if(!playing)return;playing=false;paused=true;document.getElementById("pause").style.display="flex";}
+function resumeGame(){paused=false;playing=true;last=performance.now();document.getElementById("pause").style.display="none";}
+function physics(dt){
+ if(keys.forward)vx+=11*dt;if(keys.reverse)vx-=9*dt;
+ vx*=Math.pow(.985,dt*60);vx=THREE.MathUtils.clamp(vx,-8,15);
+ vy-=18*dt;car.position.x+=vx*dt;car.position.y+=vy*dt;
+ rotation+=angular*dt;angular*=Math.pow(.985,dt*60);car.rotation.z=rotation;
+ wheels.forEach(w=>w.rotation.x-=vx*dt*2);
+ let surfaces=[];
+ for(const p of [-1.05,1.05]){
+  const wx=car.position.x+Math.cos(rotation)*p,h=groundAt(wx);
+  if(h!==null)surfaces.push(h);
+ }
+ if(surfaces.length){
+  const h=Math.max(...surfaces);
+  if(car.position.y-1.05<h&&vy<=0){
+   car.position.y=h+1.05;vy=0;
+   if(keys.forward)angular-=2.5*dt;
+   if(keys.reverse)angular+=2.5*dt;
+  }
+ }
+ if(car.position.y < -12 || Math.abs(rotation)>Math.PI*1.5)fail();
+ if(car.position.x>finish+2)victory();
+}
+function updateCamera(){
+ camera.position.x+=(car.position.x-5-camera.position.x)*.07;
+ camera.position.y+=(car.position.y+7-camera.position.y)*.05;
+ camera.lookAt(car.position.x+3,car.position.y+1,0);
+}
+function animate(time){
+ requestAnimationFrame(animate);
+ const dt=Math.min((time-last)/1000,.035);last=time;
+ if(playing){physics(dt);updateCamera();}
+ renderer.render(scene,camera);
+}
+requestAnimationFrame(animate);
+function bind(id,key){
+ const b=document.getElementById(id);
+ b.addEventListener("pointerdown",e=>{e.preventDefault();keys[key]=true;});
+ ["pointerup","pointercancel","pointerleave"].forEach(ev=>b.addEventListener(ev,()=>keys[key]=false));
+}
+bind("accelerate","forward");bind("reverse","reverse");
+addEventListener("keydown",e=>{
+ if(e.key==="ArrowRight"||e.key==="d")keys.forward=true;
+ if(e.key==="ArrowLeft"||e.key==="a")keys.reverse=true;
+});
+addEventListener("keyup",e=>{
+ if(e.key==="ArrowRight"||e.key==="d")keys.forward=false;
+ if(e.key==="ArrowLeft"||e.key==="a")keys.reverse=false;
+});
+for(let i=1;i<=30;i++){
+ const b=document.createElement("button");b.textContent=i;
+ b.onclick=()=>start(i);document.getElementById("levels").appendChild(b);
+}
+addEventListener("resize",()=>{
+ camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
+ renderer.setSize(innerWidth,innerHeight);
+});
+</script>
+</body>
+</html>
